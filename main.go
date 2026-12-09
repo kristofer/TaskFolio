@@ -1,8 +1,12 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -107,6 +111,18 @@ func initDB() error {
 			cohort_name TEXT,
 			is_suspended BOOLEAN DEFAULT 0,
 			is_current BOOLEAN DEFAULT 1
+		)
+	`)
+	if err != nil {
+		return err
+	}
+
+	_, err = db.Exec(`
+		CREATE TABLE IF NOT EXISTS sessions (
+			token_hash TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		)
 	`)
 	if err != nil {
@@ -2788,7 +2804,7 @@ func assignTaskTemplateHandler(w http.ResponseWriter, r *http.Request) {
 	templateID := r.FormValue("template_id")
 	dueDate := r.FormValue("due_date")
 	studentIDs := r.Form["student_ids"]
-	
+
 	// Get edited values from form (these may be different from template values)
 	title := r.FormValue("title")
 	description := r.FormValue("description")
@@ -2810,7 +2826,7 @@ func assignTaskTemplateHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Template not found", http.StatusNotFound)
 		return
 	}
-	
+
 	// Use edited values if provided, otherwise fall back to template values
 	if title == "" {
 		title = template.Title
@@ -3709,22 +3725,55 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Set session cookie
+	tokenBytes := make([]byte, 32)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		http.Error(w, "Unable to create session", http.StatusInternalServerError)
+		return
+	}
+	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
+	tokenHash := sha256.Sum256([]byte(token))
+	expiresAt := time.Now().Add(sessionDuration)
+
+	if err := cleanupExpiredSessions(time.Now()); err != nil {
+		http.Error(w, "Unable to create session", http.StatusInternalServerError)
+		return
+	}
+	_, err = db.Exec("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+		hex.EncodeToString(tokenHash[:]), user.ID, expiresAt.Unix())
+	if err != nil {
+		http.Error(w, "Unable to create session", http.StatusInternalServerError)
+		return
+	}
+
 	http.SetCookie(w, &http.Cookie{
-		Name:  "session",
-		Value: fmt.Sprintf("%d", user.ID),
-		Path:  "/",
+		Name:     "session",
+		Value:    token,
+		Path:     "/",
+		Expires:  expiresAt,
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteLaxMode,
 	})
 
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func logoutHandler(w http.ResponseWriter, r *http.Request) {
+	if cookie, err := r.Cookie("session"); err == nil {
+		tokenHash := sha256.Sum256([]byte(cookie.Value))
+		if _, err := db.Exec("DELETE FROM sessions WHERE token_hash = ?", hex.EncodeToString(tokenHash[:])); err != nil {
+			log.Printf("Failed to delete session on logout: %v", err)
+		}
+	}
+
 	http.SetCookie(w, &http.Cookie{
-		Name:   "session",
-		Value:  "",
-		Path:   "/",
-		MaxAge: -1,
+		Name:     "session",
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   r.TLS != nil,
+		SameSite: http.SameSiteLaxMode,
 	})
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
@@ -4158,18 +4207,34 @@ type Session struct {
 	UserID int
 }
 
+const sessionDuration = 24 * time.Hour
+
 func getSession(r *http.Request) (Session, error) {
 	cookie, err := r.Cookie("session")
 	if err != nil {
 		return Session{}, err
 	}
 
-	userID, err := strconv.Atoi(cookie.Value)
+	if err := cleanupExpiredSessions(time.Now()); err != nil {
+		return Session{}, err
+	}
+
+	tokenHash := sha256.Sum256([]byte(cookie.Value))
+	var session Session
+	err = db.QueryRow(
+		"SELECT user_id FROM sessions WHERE token_hash = ? AND expires_at > ?",
+		hex.EncodeToString(tokenHash[:]), time.Now().Unix(),
+	).Scan(&session.UserID)
 	if err != nil {
 		return Session{}, err
 	}
 
-	return Session{UserID: userID}, nil
+	return session, nil
+}
+
+func cleanupExpiredSessions(now time.Time) error {
+	_, err := db.Exec("DELETE FROM sessions WHERE expires_at <= ?", now.Unix())
+	return err
 }
 
 func getUserByID(id int) (User, error) {
