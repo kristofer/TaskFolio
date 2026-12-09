@@ -1,8 +1,14 @@
 package main
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -39,6 +45,18 @@ func createTestDB(t *testing.T) *sql.DB {
 	`)
 	if err != nil {
 		t.Fatalf("Failed to create users table: %v", err)
+	}
+
+	_, err = testDB.Exec(`
+		CREATE TABLE sessions (
+			token_hash TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL,
+			expires_at INTEGER NOT NULL,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		)
+	`)
+	if err != nil {
+		t.Fatalf("Failed to create sessions table: %v", err)
 	}
 
 	// Create tasks table
@@ -99,6 +117,156 @@ func createTestDB(t *testing.T) *sql.DB {
 	}
 
 	return testDB
+}
+
+func setupSessionTestDB(t *testing.T) *sql.DB {
+	t.Helper()
+	testDB := createTestDB(t)
+	previousDB := db
+	db = testDB
+	t.Cleanup(func() {
+		db = previousDB
+		testDB.Close()
+	})
+
+	if _, err := testDB.Exec("INSERT INTO users (id, username, password, role) VALUES (1, 'instructor1', 'password123', 'instructor')"); err != nil {
+		t.Fatalf("Failed to create test user: %v", err)
+	}
+	return testDB
+}
+
+func TestLoginCreatesRandomServerSideSession(t *testing.T) {
+	testDB := setupSessionTestDB(t)
+	request := httptest.NewRequest(http.MethodPost, "https://example.com/login", nil)
+	request.PostForm = url.Values{"username": {"instructor1"}, "password": {"password123"}}
+	response := httptest.NewRecorder()
+
+	loginHandler(response, request)
+
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("Expected redirect after login, got status %d", response.Code)
+	}
+	cookies := response.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("Expected one session cookie, got %d", len(cookies))
+	}
+	cookie := cookies[0]
+	if cookie.Value == "1" {
+		t.Fatal("Session cookie must not contain the numeric user ID")
+	}
+	tokenBytes, err := base64.RawURLEncoding.DecodeString(cookie.Value)
+	if err != nil || len(tokenBytes) != 32 {
+		t.Fatalf("Expected a base64url-encoded 32-byte token, got %q", cookie.Value)
+	}
+	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteLaxMode {
+		t.Fatalf("Unexpected session cookie security flags: %+v", cookie)
+	}
+
+	tokenHash := sha256.Sum256([]byte(cookie.Value))
+	var storedHash string
+	var userID int
+	var expiresAt int64
+	if err := testDB.QueryRow("SELECT token_hash, user_id, expires_at FROM sessions").Scan(&storedHash, &userID, &expiresAt); err != nil {
+		t.Fatalf("Failed to read stored session: %v", err)
+	}
+	if storedHash != hex.EncodeToString(tokenHash[:]) || storedHash == cookie.Value {
+		t.Fatal("Expected only the SHA-256 token hash to be stored")
+	}
+	if userID != 1 || expiresAt <= time.Now().Unix() {
+		t.Fatalf("Unexpected stored session user or expiry: user=%d expires=%d", userID, expiresAt)
+	}
+
+	request = httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+	request.AddCookie(cookie)
+	session, err := getSession(request)
+	if err != nil || session.UserID != userID {
+		t.Fatalf("Expected issued token to authenticate user %d, got session=%+v err=%v", userID, session, err)
+	}
+
+	request = httptest.NewRequest(http.MethodPost, "http://example.com/login", nil)
+	request.PostForm = url.Values{"username": {"instructor1"}, "password": {"password123"}}
+	response = httptest.NewRecorder()
+	loginHandler(response, request)
+	if cookies := response.Result().Cookies(); len(cookies) != 1 || cookies[0].Secure {
+		t.Fatalf("Expected an HTTP session cookie without Secure, got %+v", cookies)
+	}
+}
+
+func TestForgedOrEditedSessionCookieDoesNotAuthenticate(t *testing.T) {
+	testDB := setupSessionTestDB(t)
+	token := "valid-session-token"
+	tokenHash := sha256.Sum256([]byte(token))
+	_, err := testDB.Exec("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, 1, ?)",
+		hex.EncodeToString(tokenHash[:]), time.Now().Add(sessionDuration).Unix())
+	if err != nil {
+		t.Fatalf("Failed to create test session: %v", err)
+	}
+
+	for _, value := range []string{"1", token + "edited"} {
+		request := httptest.NewRequest(http.MethodGet, "/", nil)
+		request.AddCookie(&http.Cookie{Name: "session", Value: value})
+		if session, err := getSession(request); err == nil {
+			t.Errorf("Cookie %q unexpectedly authenticated session %+v", value, session)
+		}
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.AddCookie(&http.Cookie{Name: "session", Value: token})
+	session, err := getSession(request)
+	if err != nil || session.UserID != 1 {
+		t.Fatalf("Expected original token to authenticate, got session=%+v err=%v", session, err)
+	}
+}
+
+func TestExpiredSessionIsRejectedAndDeleted(t *testing.T) {
+	testDB := setupSessionTestDB(t)
+	token := "expired-session-token"
+	tokenHash := sha256.Sum256([]byte(token))
+	hash := hex.EncodeToString(tokenHash[:])
+	if _, err := testDB.Exec("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, 1, ?)", hash, time.Now().Add(-time.Hour).Unix()); err != nil {
+		t.Fatalf("Failed to create expired test session: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.AddCookie(&http.Cookie{Name: "session", Value: token})
+	if _, err := getSession(request); err == nil {
+		t.Fatal("Expected expired session to be rejected")
+	}
+
+	var count int
+	if err := testDB.QueryRow("SELECT COUNT(*) FROM sessions WHERE token_hash = ?", hash).Scan(&count); err != nil {
+		t.Fatalf("Failed to verify expired session cleanup: %v", err)
+	}
+	if count != 0 {
+		t.Fatal("Expected expired session to be deleted")
+	}
+}
+
+func TestLogoutDeletesServerSideSession(t *testing.T) {
+	testDB := setupSessionTestDB(t)
+	token := "logout-session-token"
+	tokenHash := sha256.Sum256([]byte(token))
+	hash := hex.EncodeToString(tokenHash[:])
+	if _, err := testDB.Exec("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, 1, ?)", hash, time.Now().Add(sessionDuration).Unix()); err != nil {
+		t.Fatalf("Failed to create test session: %v", err)
+	}
+
+	request := httptest.NewRequest(http.MethodPost, "https://example.com/logout", nil)
+	request.AddCookie(&http.Cookie{Name: "session", Value: token})
+	response := httptest.NewRecorder()
+	logoutHandler(response, request)
+
+	var count int
+	if err := testDB.QueryRow("SELECT COUNT(*) FROM sessions WHERE token_hash = ?", hash).Scan(&count); err != nil {
+		t.Fatalf("Failed to verify logout session deletion: %v", err)
+	}
+	if count != 0 {
+		t.Fatal("Expected logout to delete the server-side session")
+	}
+	cookies := response.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].MaxAge >= 0 || !cookies[0].HttpOnly || !cookies[0].Secure || cookies[0].SameSite != http.SameSiteLaxMode {
+		t.Fatalf("Unexpected logout cookie: %+v", cookies)
+	}
 }
 
 func TestDatabaseInitialization(t *testing.T) {
